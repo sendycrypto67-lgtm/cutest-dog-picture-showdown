@@ -10,7 +10,9 @@
 // entry.png and verifies the copy matches the source exactly. The
 // write is atomic: the bytes are staged in a temporary file inside
 // the target directory first and then renamed into place, so a failed
-// run can never leave a partial entry.png behind.
+// run can never leave a partial entry.png behind. The rename also
+// consumes the temporary file, so no cleanup step is needed on
+// success: after the rename there is no temp file left to delete.
 //
 // Before any file is touched, the program checks the entry against
 // the bounty gate itself: the file must be a whole JPEG under 1 MiB
