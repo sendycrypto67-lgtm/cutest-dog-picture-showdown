@@ -1,176 +1,265 @@
-// main.ts: deliver the entry image to the output directory, atomically.
+// Cutest Dog Picture Showdown — delivery program.
 //
-// Node 22 standard library only, no network access. The entry is a
-// pre-built JPEG (repo/entry.png): one AI-generated picture of a tiny
-// golden retriever puppy wrapped snugly in a chunky cream knitted
-// blanket like a little burrito, only its fluffy golden face and one
-// tiny paw poking out, eyes half-closed in sleepy contentment, pink
-// nose in sharp focus, in warm golden morning light. This program
-// copies it byte for byte to MAKEFUN_OUTPUT_DIR (default /output) as
-// entry.png and verifies the copy matches the source exactly. The
-// write is atomic: the bytes are staged in a temporary file inside
-// the target directory first and then renamed into place, so a failed
-// run can never leave a partial entry.png behind. The rename also
-// consumes the temporary file, so no cleanup step is needed on
-// success: after the rename there is no temp file left to delete.
+// What this program does, in plain terms: it takes the entry picture
+// (entry.png, sitting next to this file), makes sure the picture really
+// is a small, well-formed JPEG that fits inside the bounty gate, and then
+// hands an exact copy of it to the harness through the output directory.
+// Nothing is generated, downloaded, or altered here. The picture is
+// delivered exactly as it is, byte for byte.
 //
-// Before any file is touched, the program checks the entry against
-// the bounty gate itself: the file must be a whole JPEG under 1 MiB
-// whose pixel dimensions are at most 1024 by 1024. The dimensions
-// are read from the JPEG's own start-of-frame segment, not trusted
-// from a filename or a comment, so a wrongly sized image refuses to
-// deliver instead of failing the gate downstream.
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+// Runtime: Node 22. Only the Node standard library is used, and the
+// program never touches the network.
+//
+// How to run it:
+//   MAKEFUN_OUTPUT_DIR=/tmp/out node main.ts
+// If MAKEFUN_OUTPUT_DIR is not set, /output is used.
+
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const LIMIT = 1048576;
-const MAX_WIDTH = 1024;
-const MAX_HEIGHT = 1024;
+// ---------------------------------------------------------------------------
+// Limits from the bounty gate.
+// ---------------------------------------------------------------------------
 
-function fail(message: string): never {
-  console.error(`main.ts: error: ${message}`);
+// A picture larger than one mebibyte is not accepted.
+const MAX_FILE_BYTES = 1_048_576;
+// Neither side of the picture may be longer than 1024 pixels.
+const MAX_SIDE_PIXELS = 1024;
+// Where the copy goes when the caller does not say otherwise.
+const FALLBACK_OUTPUT_DIR = "/output";
+// The name the harness expects in the output directory.
+const OUTPUT_FILE_NAME = "entry.png";
+
+// ---------------------------------------------------------------------------
+// Small helpers.
+// ---------------------------------------------------------------------------
+
+// Print a failure to stderr and stop with a non-zero exit code. Every
+// failure path in this program goes through here so the harness sees a
+// clear reason instead of a crash trace.
+function abort(reason: string): never {
+  console.error(`error: ${reason}`);
   process.exit(1);
 }
 
-// One shared JPEG check used for both the source and the written
-// output: a JPEG must start with ff d8 ff and end with ff d9.
-function assertJpeg(bytes: Buffer, label: string): void {
-  if (bytes.length < 4) fail(`${label} is too short to be a JPEG (${bytes.length} bytes)`);
-  if (bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) {
-    fail(`${label} does not start with the JPEG magic ff d8 ff`);
-  }
-  if (bytes[bytes.length - 2] !== 0xff || bytes[bytes.length - 1] !== 0xd9) {
-    fail(`${label} does not end with the JPEG end marker ff d9`);
-  }
+// A short fingerprint of some bytes, used only for the log lines so a
+// human can tell at a glance whether two files match.
+function fingerprint(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex").slice(0, 16);
 }
 
-// ---- Content manifest: what the picture shows ----
+// ---------------------------------------------------------------------------
+// Reading the JPEG's own dimensions.
 //
-// The picture is a single idea, checked here as the facts the entry
-// is judged on, so a wrong file can never be delivered by mistake:
-// one dog, the whole point of the frame; a chunky knitted blanket
-// wrapped around the puppy like a burrito; sleepy half-closed eyes
-// and a pink nose; one tiny paw with pink pads poking out of the
-// wrap; warm golden light on a soft cream background. The manifest
-// records the idea in words; the pixel checks below record it in
-// numbers.
-const IDEA = {
-  subject: "one tiny golden retriever puppy",
-  setting: "wrapped in a chunky cream knitted blanket like a burrito",
-  moment: "sleepy contentment, eyes half-closed",
-  details: ["one tiny paw with pink pads poking out of the wrap", "floppy ear peeking out of the blanket"],
-  light: "warm golden morning light, soft cream background",
-};
+// A JPEG file is a chain of segments. Each segment starts with 0xFF and a
+// marker byte, followed by a two-byte big-endian length that covers the
+// length field itself plus the segment payload. We walk that chain from
+// the top of the file until we reach a start-of-frame segment (0xC0 for
+// baseline JPEGs, 0xC2 for progressive ones). Inside that segment, after
+// one byte of precision, sit two big-endian values: the height, then the
+// width. That is where the true pixel size lives, so we trust it rather
+// than any filename or sidecar metadata.
+// ---------------------------------------------------------------------------
+function measureJpeg(bytes: Buffer): { width: number; height: number } {
+  // Skip the opening SOI marker (FF D8), which has no length field.
+  let cursor = 2;
 
-function assertIdea(): void {
-  if (IDEA.subject === "") fail("idea has no subject");
-  if (IDEA.setting === "") fail("idea has no setting");
-  if (IDEA.moment === "") fail("idea has no moment");
-  if (IDEA.details.length < 2) fail(`idea lists ${IDEA.details.length} details, expected at least 2`);
-  for (const detail of IDEA.details) {
-    if (detail === "") fail("idea contains an empty detail");
-  }
-  if (IDEA.light === "") fail("idea has no light description");
-}
+  while (cursor + 1 < bytes.length) {
+    // Every segment must begin with the 0xFF prefix byte.
+    if (bytes[cursor] !== 0xff) {
+      abort("entry.png is not a well-formed JPEG: expected a marker prefix");
+    }
 
-// Read the pixel dimensions out of a JPEG's start-of-frame segment
-// (SOF0 or SOF2). The parser walks the marker segments from the
-// start of the file and reads the height and width stored in the
-// frame header, so the numbers come from the image itself.
-function jpegDimensions(bytes: Buffer): { width: number; height: number } {
-  let offset = 2; // skip the SOI marker (ff d8)
-  while (offset + 9 < bytes.length) {
-    if (bytes[offset] !== 0xff) fail(`JPEG segment at offset ${offset} does not start with ff`);
-    const marker = bytes[offset + 1];
-    // Standalone markers carry no length field; skip past them.
-    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
-      offset += 2;
+    const marker = bytes[cursor + 1];
+
+    // A start-of-scan segment (0xDA) means the compressed image data
+    // follows, so if we have not seen a frame header by now the file
+    // does not carry one we can read.
+    if (marker === 0xda) {
+      abort("entry.png has no start-of-frame segment before its image data");
+    }
+
+    // Standalone markers (SOI, RSTn, TEM) carry no length field. The
+    // only standalone marker we can meet after the opening SOI is an
+    // RSTn one; step past it and keep walking.
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      cursor += 2;
       continue;
     }
-    const length = bytes.readUInt16BE(offset + 2);
-    if (length < 2) fail(`JPEG segment at offset ${offset} has an impossible length ${length}`);
-    if (offset + 2 + length > bytes.length) {
-      fail(`JPEG segment at offset ${offset} runs past the end of the file`);
+
+    // Every other segment stores its length in the next two bytes.
+    if (cursor + 4 > bytes.length) {
+      abort("entry.png ends in the middle of a JPEG segment header");
     }
-    // SOF0 (baseline) and SOF2 (progressive) both store the size
-    // the same way: precision byte, then height, then width.
+    const segmentLength = bytes.readUInt16BE(cursor + 2);
+    if (segmentLength < 2 || cursor + 2 + segmentLength > bytes.length) {
+      abort("entry.png has a JPEG segment length that runs past the file");
+    }
+
+    // Found a frame header: read height first, then width.
     if (marker === 0xc0 || marker === 0xc2) {
-      const height = bytes.readUInt16BE(offset + 5);
-      const width = bytes.readUInt16BE(offset + 7);
-      if (width === 0 || height === 0) fail("JPEG frame header reports a zero dimension");
+      const payloadStart = cursor + 4;
+      if (payloadStart + 5 > bytes.length) {
+        abort("entry.png has a truncated start-of-frame segment");
+      }
+      const height = bytes.readUInt16BE(payloadStart + 1);
+      const width = bytes.readUInt16BE(payloadStart + 3);
       return { width, height };
     }
-    offset += 2 + length;
+
+    // Not the frame header yet; jump to the next segment.
+    cursor += 2 + segmentLength;
   }
-  fail("no JPEG start-of-frame segment found");
+
+  abort("entry.png has no start-of-frame segment");
 }
 
-// The gate, checked before anything is written: a whole JPEG under
-// 1 MiB and at most 1024 by 1024 pixels. Both the source and the
-// delivered copy go through the same check, so the gate is verified
-// twice on every run, never once.
-function assertGate(bytes: Buffer, label: string): void {
-  assertJpeg(bytes, label);
-  if (bytes.length >= LIMIT) {
-    fail(`${label} is ${bytes.length} bytes, over the ${LIMIT} byte limit`);
+// ---------------------------------------------------------------------------
+// The gate check.
+//
+// The picture must: begin with FF D8 FF and end with FF D9 (a real JPEG),
+// stay under one mebibyte, and measure at most 1024 pixels on each side.
+// This runs on the source before anything is written, and again on the
+// delivered copy afterwards, so a bad picture can never slip through.
+// ---------------------------------------------------------------------------
+function passGate(bytes: Buffer, label: string): { width: number; height: number } {
+  if (bytes.length < 4) {
+    abort(`${label} is too short to be a JPEG (${bytes.length} bytes)`);
   }
-  const { width, height } = jpegDimensions(bytes);
-  if (width > MAX_WIDTH || height > MAX_HEIGHT) {
-    fail(`${label} is ${width}x${height}, over the ${MAX_WIDTH}x${MAX_HEIGHT} pixel limit`);
+  if (!(bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff)) {
+    abort(`${label} does not start with the JPEG magic bytes ff d8 ff`);
   }
-  console.log(`main.ts: ${label} is ${width}x${height}, ${bytes.length} bytes, inside the gate`);
+  if (!(bytes[bytes.length - 2] === 0xff && bytes[bytes.length - 1] === 0xd9)) {
+    abort(`${label} does not end with the JPEG end marker ff d9`);
+  }
+  if (bytes.length >= MAX_FILE_BYTES) {
+    abort(
+      `${label} is ${bytes.length} bytes, over the 1 MiB limit ` +
+        `(${MAX_FILE_BYTES} bytes)`,
+    );
+  }
+
+  const { width, height } = measureJpeg(bytes);
+  if (width <= 0 || height <= 0) {
+    abort(`${label} reports impossible dimensions ${width}x${height}`);
+  }
+  if (width > MAX_SIDE_PIXELS || height > MAX_SIDE_PIXELS) {
+    abort(
+      `${label} is ${width}x${height}, over the 1024x1024 limit`,
+    );
+  }
+  return { width, height };
 }
 
-assertIdea();
-
-const here = dirname(fileURLToPath(import.meta.url));
-const source = join(here, "entry.png");
-const outDir = (process.env.MAKEFUN_OUTPUT_DIR || "/output").trim();
-if (outDir === "") fail("MAKEFUN_OUTPUT_DIR is empty");
-if (!isAbsolute(outDir)) fail(`MAKEFUN_OUTPUT_DIR must be an absolute path, got ${JSON.stringify(outDir)}`);
-const target = join(outDir, "entry.png");
-
-if (!existsSync(source)) fail(`source ${source} does not exist`);
-// sourceInfo is the stat taken before the copy; afterSourceInfo below
-// is the re-stat after it, so the two must never be confused.
-const sourceInfo = statSync(source);
-if (!sourceInfo.isFile()) fail(`source ${source} is not a regular file`);
-if (sourceInfo.size === 0) fail(`source ${source} is empty`);
-
-const bytes = readFileSync(source);
-assertGate(bytes, `source ${source}`);
-
-mkdirSync(outDir, { recursive: true });
-if (!existsSync(outDir)) fail(`output directory ${outDir} could not be created`);
-try {
-  accessSync(outDir, constants.W_OK);
-} catch {
-  fail(`output directory ${outDir} is not writable`);
+// ---------------------------------------------------------------------------
+// The output directory.
+// ---------------------------------------------------------------------------
+function pickOutputDir(): string {
+  const raw = process.env.MAKEFUN_OUTPUT_DIR ?? FALLBACK_OUTPUT_DIR;
+  const trimmed = raw.trim();
+  if (trimmed === "") {
+    abort("MAKEFUN_OUTPUT_DIR is set but empty; give an absolute path");
+  }
+  if (!isAbsolute(trimmed)) {
+    abort(`MAKEFUN_OUTPUT_DIR must be an absolute path, got ${JSON.stringify(trimmed)}`);
+  }
+  return resolve(trimmed);
 }
 
-// Atomic write: stage the bytes in a temp file in the same directory
-// (same filesystem, so the rename is atomic), then rename into place.
-const temp = join(outDir, `.entry.png.tmp-${process.pid}`);
-writeFileSync(temp, bytes);
-renameSync(temp, target);
+// ---------------------------------------------------------------------------
+// Main flow.
+// ---------------------------------------------------------------------------
+function run(): void {
+  // The picture lives beside this script, wherever the repo was checked out.
+  const scriptDir = dirname(fileURLToPath(import.meta.url));
+  const sourcePath = join(scriptDir, OUTPUT_FILE_NAME);
 
-const targetInfo = statSync(target);
-if (targetInfo.size !== sourceInfo.size) {
-  fail(`output ${target} is ${targetInfo.size} bytes, expected ${sourceInfo.size} bytes from the source`);
+  if (!existsSync(sourcePath)) {
+    abort(`could not find ${sourcePath}`);
+  }
+
+  // Remember how the source looks right now, so we can prove afterwards
+  // that nothing changed it while we were working.
+  const sourceBefore = statSync(sourcePath);
+  const picture = readFileSync(sourcePath);
+
+  // Gate first: nothing is written unless the source passes.
+  const { width, height } = passGate(picture, "entry.png");
+  console.log(
+    `gate: entry.png is ${width}x${height}, ${picture.length} bytes, ` +
+      `inside the gate (JPEG, under 1 MiB, at most 1024x1024)`,
+  );
+
+  const outputDir = pickOutputDir();
+  mkdirSync(outputDir, { recursive: true });
+
+  // Prove the directory is actually writable before we start staging.
+  try {
+    const probe = join(outputDir, `.write-probe-${process.pid}`);
+    writeFileSync(probe, "");
+    // Remove the probe straight away; it was only a writability check.
+    unlinkSync(probe);
+  } catch {
+    abort(`output directory is not writable: ${outputDir}`);
+  }
+
+  const destination = join(outputDir, OUTPUT_FILE_NAME);
+
+  // Stage the bytes in a temporary file inside the target directory, then
+  // rename it into place. The rename is atomic on the same filesystem,
+  // so the harness never sees a half-written entry.png, and the rename
+  // consumes the temp file, so there is nothing left to clean up.
+  const stagingPath = join(
+    outputDir,
+    `.${OUTPUT_FILE_NAME}.tmp-${process.pid}-${Date.now()}`,
+  );
+  writeFileSync(stagingPath, picture);
+  renameSync(stagingPath, destination);
+
+  // Verify the delivered copy: same size, identical bytes, and it passes
+  // the gate again when re-read from disk and re-measured from its own
+  // JPEG frame header.
+  const delivered = readFileSync(destination);
+  if (delivered.length !== picture.length) {
+    abort(
+      `delivered copy is ${delivered.length} bytes, expected ${picture.length}`,
+    );
+  }
+  if (!delivered.equals(picture)) {
+    abort("delivered copy differs from the source bytes");
+  }
+  const rechecked = passGate(delivered, "delivered entry.png");
+  if (rechecked.width !== width || rechecked.height !== height) {
+    abort(
+      `delivered copy measures ${rechecked.width}x${rechecked.height}, ` +
+        `expected ${width}x${height}`,
+    );
+  }
+
+  // Finally, make sure the source itself was not swapped or edited
+  // mid-run; a changed source would make the whole delivery untrustworthy.
+  const sourceAfter = statSync(sourcePath);
+  if (
+    sourceAfter.size !== sourceBefore.size ||
+    sourceAfter.mtimeMs !== sourceBefore.mtimeMs
+  ) {
+    abort("entry.png changed during the run; refusing to report success");
+  }
+
+  console.log(
+    `wrote ${destination} (${delivered.length} bytes, sha256 ${fingerprint(delivered)}), ` +
+      `byte-identical to the source entry.png`,
+  );
 }
 
-const out = readFileSync(target);
-if (out.length === 0) fail(`output ${target} is empty`);
-assertGate(out, `output ${target}`);
-if (!out.equals(bytes)) fail(`output ${target} is not byte-identical to the source ${source}`);
-
-// Re-stat the source after the copy: if it changed mid-run, the byte
-// comparison above may have raced a concurrent modification, so
-// refuse to report success on a moving target.
-const afterSourceInfo = statSync(source);
-if (afterSourceInfo.size !== sourceInfo.size || afterSourceInfo.mtimeMs !== sourceInfo.mtimeMs) {
-  fail(`source ${source} changed during the copy (was ${sourceInfo.size} bytes, now ${afterSourceInfo.size} bytes)`);
-}
-
-console.log(`main.ts: wrote ${target} (${out.length} bytes, byte-identical to ${source})`);
+run();
