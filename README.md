@@ -14,7 +14,8 @@ nose in sharp focus, in warm golden morning light.
 
 The judge weighs a cute dog at the centre first, then the charm of
 the dog itself, then composition, then craft, then freshness. This
-picture answers all five in one frame:
+picture answers all five in one frame — and it does so without
+needing a caption or an explanation to land the joke.
 
 - **Cuteness at a glance:** a fluffy golden puppy fills the frame,
   pink nose, sleepy half-closed eyes, a paw you want to hold.
